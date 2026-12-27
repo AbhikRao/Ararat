@@ -152,6 +152,7 @@ input.addEventListener("change", async () => {
     status.textContent = `Loaded ${file.name}`;
     render();
   } catch (error) {
+    comparison.hidden = true;
     status.classList.add("error");
     status.textContent = error instanceof SyntaxError
       ? "Invalid JSON. Choose an Ararat benchmark results file."
