@@ -273,6 +273,26 @@ class TestRunProvenance(unittest.TestCase):
         self.assertEqual(statuses["#organize"], failed)
         self.assertEqual(statuses["#exec-0-0"], "http://schema.org/CompletedActionStatus")
 
+    def test_failed_execution_has_a_reason_and_no_output(self):
+        known = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:04+00:00"), failure_reason="worker_lost")
+        other = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:05+00:00"), failure_reason="out_of_memory")
+        # Records written before the reason was stored, with the digest of an empty output.
+        older = dict(_record(NODES[1], "FAILED", "2026-12-01T10:00:06+00:00"),
+                     output_sha256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", output_bytes=0)
+        graph = by_id(crate_with_runs(RECORDS + [known, other, older]))
+
+        self.assertEqual(graph["#exec-3-1"]["ararat:failureReason"], "worker_lost")
+        self.assertIn("lost its claim", graph["#exec-3-1"]["error"])
+        self.assertEqual(graph["#exec-4-1"]["error"], "out_of_memory")
+        self.assertNotIn("error", graph["#exec-5-1"])
+        for idx in (3, 4, 5):
+            self.assertNotIn("result", graph[f"#exec-{idx}-1"])
+            self.assertNotIn(f"#output-{idx}-1", graph)
+        for idx, record in enumerate(RECORDS):
+            action = graph[f"#exec-{idx}-{record['node_id']}"]
+            self.assertIn(action["result"]["@id"], graph)
+            self.assertNotIn("error", action)
+
 
 if __name__ == "__main__":
     unittest.main()

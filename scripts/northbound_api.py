@@ -474,6 +474,13 @@ WORKFLOW_LANGUAGE = {
 }
 
 
+# What each failure_reason of an :ExecutionRecord means, for the crate's readers.
+FAILURE_REASONS = {
+    "service_failed": "The service could not be started or did not finish successfully.",
+    "worker_lost": "The worker lost its claim before the service's result was saved.",
+}
+
+
 def _count(n, noun):
     return f"{n} {noun}" + ("" if n == 1 else "s")
 
@@ -520,10 +527,11 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "@type": ["SoftwareApplication", "prov:Agent"],
                 "name": worker_id,
             }
-        action_status = completed if str(rec.get("status", "COMPLETED")) == "COMPLETED" else failed
+        succeeded = str(rec.get("status", "COMPLETED")) == "COMPLETED"
+        action_status = completed if succeeded else failed
         act_id = f"#exec-{idx}-{node_id}"
         out_id = f"#output-{idx}-{node_id}"
-        executions.append({
+        execution = {
             "@id": act_id,
             "@type": ["CreateAction", "prov:Activity"],
             "name": f"Execute {node_name} ({node_id})",
@@ -538,16 +546,24 @@ def build_rocrate_provenance(nodes, edges, records, policy_info, workflow_name="
                 "image": rec.get("image", ""),
                 "policy": rec.get("policy", policy_name),
             },
-            "result": {"@id": out_id},
-        })
-        outputs.append({
-            "@id": out_id,
-            "@type": "CreativeWork",
-            "name": f"Output of {node_name} ({node_id})",
-            "sha256": rec.get("output_sha256", ""),
-            "contentSize": rec.get("output_bytes", 0),
-            "encodingFormat": "application/json",
-        })
+        }
+        executions.append(execution)
+        if succeeded:
+            execution["result"] = {"@id": out_id}
+            outputs.append({
+                "@id": out_id,
+                "@type": "CreativeWork",
+                "name": f"Output of {node_name} ({node_id})",
+                "sha256": rec.get("output_sha256", ""),
+                "contentSize": rec.get("output_bytes", 0),
+                "encodingFormat": "application/json",
+            })
+        else:
+            # A failed attempt has no output. Older records still hold the digest of an empty one.
+            reason = rec.get("failure_reason")
+            if reason:
+                execution["error"] = FAILURE_REASONS.get(reason, reason)
+                execution["ararat:failureReason"] = reason
         controls.append({
             "@id": f"#control-{idx}-{node_id}",
             "@type": "ControlAction",
@@ -661,7 +677,8 @@ def get_provenance_neo4j(driver):
             "MATCH (r:ExecutionRecord) "
             "RETURN r.node_id AS node_id, r.node_name AS node_name, r.worker_id AS worker_id, "
             "r.status AS status, r.timestamp_utc AS timestamp_utc, r.output_sha256 AS output_sha256, "
-            "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy "
+            "r.output_bytes AS output_bytes, r.platform AS platform, r.image AS image, r.policy AS policy, "
+            "r.failure_reason AS failure_reason "
             "ORDER BY r.timestamp_utc, r.node_id"
         )]
         pol_rec = session.run(
