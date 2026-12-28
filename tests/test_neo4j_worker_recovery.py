@@ -399,6 +399,36 @@ class TestWorkerRecovery(unittest.TestCase):
         self.assertEqual(self.node()["status"], "FAILED")
         self.assertEqual(self.node(1)["status"], "BLOCKED")
 
+    def test_children_of_a_service_are_gone_before_its_node_is_replayed(self):
+        beats = self.scratch / "beats"
+        child = self.scratch / "child.py"
+        child.write_text(
+            "import time\n"
+            "until = time.monotonic() + 30\n"
+            "while time.monotonic() < until:\n"
+            f"    with open({str(beats)!r}, 'a') as output:\n"
+            "        output.write('.')\n"
+            "    time.sleep(0.02)\n",
+            encoding="utf-8",
+        )
+        script = self.scratch / "parent_service.py"
+        script.write_text(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, {str(child)!r}], check=True)\n",
+            encoding="utf-8",
+        )
+        self.seed(replay=True, image=str(script))
+        worker, log = self.launch("run", "slow", lease_ms=900)
+        self.wait_for(beats.exists, "service did not start its child")
+        self.expire()
+        self.assertNotEqual(worker.wait(timeout=20), 0)
+        self.assertIn("Worker claim expired during service execution", log.read_text())
+        written = beats.stat().st_size
+        time.sleep(0.5)
+        self.assertEqual(beats.stat().st_size, written, "the child was still running")
+        self.assertIn("RECOVERED 1", self.invoke("recover").stdout)
+        self.assertEqual(self.node()["status"], "PENDING")
+
     def test_legacy_running_node_is_reported_without_automatic_replay(self):
         self.seed(replay=True)
         self.query(
