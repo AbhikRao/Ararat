@@ -132,6 +132,8 @@ Each claim has a unique token and a deadline stored in Neo4j. Workers renew the 
 
 The next worker pass checks for expired claims. If the node opted in with `retry_on_worker_loss: true`, it becomes ready for one replay when its dependencies permit. Otherwise, or if the replay also loses its worker, Ararat marks the node failed and applies downstream fault isolation. Each expired attempt has a failed execution record with reason `worker_lost`.
 
+A worker that finds its claim expired stops the running service before it exits. This includes every process the service started and, for `platform: docker`, its container. A worker that is killed cannot do this, so its service may keep running.
+
 Replay can repeat external side effects if the original process continued running or finished before its worker exited. Reserve it for idempotent services. The token protects writes to Ararat's graph.
 
 To continue a graph already stored in Neo4j, use the same connection settings and run:
