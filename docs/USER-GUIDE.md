@@ -201,3 +201,23 @@ pixi run --locked python -m unittest discover -s tests -p test_northbound_server
 ```
 
 Set `ARARAT_NORTHBOUND_TEST_USER` if the disposable instance uses an account other than `neo4j`.
+
+### What an execution record holds
+
+Every attempt to run a node on Neo4j leaves an `:ExecutionRecord`, which `GET /provenance` exports as one action of the crate.
+
+| | Record in Neo4j | In the exported crate |
+| --- | --- | --- |
+| Completed | `output_sha256` and `output_bytes` of everything the service wrote to stdout | the action's `result`, with `sha256` and `contentSize` |
+| Failed | `failure_reason`: `service_failed` or `worker_lost`; no digest or size | the action's `error` and `ararat:failureReason`; no `result` |
+
+The digest is of the exact bytes, so you can check a saved output against it:
+
+```bash
+python3 scripts/feature_extractor.py > output.txt
+sha256sum output.txt
+```
+
+The node itself keeps only the first 256 characters, in `last_output`. Records written by earlier versions hold the digest of that shortened text, so for longer outputs it does not match the full output.
+
+Each run of `main.mojo` on Neo4j uses its own worker ID, such as `cli-worker-3f9a1c07`, and prints it when it claims a node. The records therefore show which run lost a node and which one took over.

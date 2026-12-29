@@ -5,6 +5,11 @@ trait LaunchMonitor:
     def renew(self) raises -> Bool:
         ...
 
+def output_summary(output: String) raises -> String:
+    """The start of a service's output, short enough to store on its node."""
+    var text = Python.import_module("builtins").str(output).strip()
+    return String(text[:256])
+
 struct ServiceLauncher:
     """
     Infrastructure Layer: Handles the execution of external service instances.
@@ -51,12 +56,12 @@ struct ServiceLauncher:
         return cmd_list^
 
     def _report_output(self, stdout: PythonObject) raises -> String:
-        var trimmed = stdout.strip()
-        var text = String(trimmed)
+        """Print the output and return all of it, unchanged, so that callers can hash what the service wrote."""
+        var text = String(stdout.strip())
         if text != "":
             print(text)
         print("   [Launcher] Service execution completed successfully.")
-        return String(trimmed[:256])
+        return String(stdout)
 
     def launch_container(mut self, platform: String, image: String, params: String) raises -> String:
         """Launch a service using an argument list and return its stdout summary."""
@@ -79,12 +84,12 @@ struct ServiceLauncher:
                 if attempt == max_retries:
                     print("   [Launcher] ERROR: All " + String(max_retries) + " attempts failed for " + image + ": " + String(err))
                     raise Error(String(err))
-        return captured_out
+        return output_summary(captured_out)
 
     def launch_monitored[M: LaunchMonitor](
         self, platform: String, image: String, lease_ms: Int, monitor: M
     ) raises -> Tuple[Bool, String]:
-        """Run the service with the usual retry limit while renewing its claim."""
+        """Run the service with the usual retry limit while renewing its claim. Returns its complete stdout."""
         var command = self._command(platform, image, "")
         for attempt in range(1, 4):
             if attempt > 1:
@@ -108,7 +113,8 @@ struct ServiceLauncher:
             raise Error("Worker claim expired before service launch")
 
         # Files avoid blocking the subprocess if it writes more than a pipe can buffer.
-        var output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        # newline="" keeps line endings as written: the output is hashed for provenance.
+        var output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", newline="")
         var process = Python.none()
         try:
             # Use the same argument list as the unmonitored launcher.

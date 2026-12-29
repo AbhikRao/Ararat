@@ -44,10 +44,12 @@ def run_workflow(
             else:
                 neo.initialize_workflow_from_yaml(yaml_path, place_topology)
 
+            # Provenance has to tell a worker that was lost from the one that took over.
+            var worker_id = "cli-worker-" + String(Python.import_module("uuid").uuid4().hex[:8])
             var clock = Python.import_module("time")
             var completed = 0
             while completed < iterations:
-                if neo.run_orchestration_loop("cli-worker"):
+                if neo.run_orchestration_loop(worker_id):
                     completed += 1
                 elif resume and neo.has_pending_worker_activity():
                     clock.sleep(0.1)

@@ -1,16 +1,19 @@
 """Regression tests for claim expiry, worker replay, and stale results."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 MOJO = shutil.which("mojo")
 URI = os.getenv("ARARAT_RECOVERY_TEST_URI")
 TEST_AGENT = "ararat-recovery-test"
@@ -524,6 +527,96 @@ class TestWorkerRecovery(unittest.TestCase):
         self.assertIn("RECOVERED 1", self.invoke("recover").stdout)
         self.assertEqual(self.node(1)["status"], "RUNNING")
 
+    def write_output_service(self, name, output):
+        script = self.scratch / name
+        script.write_text(f"import sys\nsys.stdout.buffer.write({output!r})\n", encoding="utf-8")
+        return str(script)
+
+    def exported_executions(self):
+        """The crate of GET /provenance: each node execution with the output it links to, if any."""
+        from scripts.northbound_api import get_provenance_neo4j
+
+        graph = {entity["@id"]: entity for entity in get_provenance_neo4j(self.driver)["@graph"]}
+        return [
+            (entity, graph[entity["result"]["@id"]] if "result" in entity else None)
+            for key, entity in graph.items() if key.startswith("#exec-")
+        ]
+
+    def test_provenance_digest_covers_the_whole_output(self):
+        # The two outputs only differ after the part that is kept on the node.
+        same_start = b"reading 0.05\n" * 400
+        digests = []
+        for name, output in (("first.py", same_start + b"alarm: no\n"), ("second.py", same_start + b"alarm: yes\n")):
+            with self.subTest(service=name):
+                self.query("MATCH (n) DETACH DELETE n")
+                self.seed(image=self.write_output_service(name, output))
+                self.assertIn("RAN True", self.invoke("run", "worker").stdout)
+                (_, exported), = self.exported_executions()
+                self.assertEqual(exported["sha256"], hashlib.sha256(output).hexdigest())
+                self.assertEqual(exported["contentSize"], len(output))
+                self.assertEqual(self.node()["last_output"], output.decode()[:256])
+                digests.append(exported["sha256"])
+        self.assertNotEqual(*digests)
+
+    def test_provenance_digest_is_of_the_bytes_the_service_wrote(self):
+        outputs = {
+            "surrounding_space.py": b"\n  {\"ndvi\": 0.41}  \n\n",
+            "windows_line_endings.py": b"a,b\r\n1,2\r\n",
+            "outside_ascii.py": "caf\u00e9 \u2713\n".encode("utf-8"),
+            "zero_byte.py": b"before\x00after\n",
+            "nothing.py": b"",
+            "over_a_megabyte.py": b"0123456789abcdef" * 80_000,
+        }
+        for name, output in outputs.items():
+            with self.subTest(service=name):
+                self.query("MATCH (n) DETACH DELETE n")
+                self.seed(image=self.write_output_service(name, output))
+                self.assertIn("RAN True", self.invoke("run", "worker").stdout)
+                (_, exported), = self.exported_executions()
+                self.assertEqual(
+                    (exported["sha256"], exported["contentSize"]),
+                    (hashlib.sha256(output).hexdigest(), len(output)),
+                )
+
+    def test_failed_attempts_are_exported_with_their_reason_and_without_an_output(self):
+        script = self.scratch / "failing.py"
+        script.write_text("print('partial result')\nraise SystemExit(1)\n", encoding="utf-8")
+        self.seed(replay=True, image=str(script))
+        self.claim("crashed")
+        self.expire()
+        self.assertIn("RECOVERED 1", self.invoke("recover").stdout)
+        self.assertIn("RAN False", self.invoke("run", "replacement").stdout)
+
+        exported = self.exported_executions()
+        self.assertEqual(
+            [(action["agent"]["@id"], action["ararat:failureReason"]) for action, _ in exported],
+            [("#agent-crashed", "worker_lost"), ("#agent-replacement", "service_failed")],
+        )
+        for action, output in exported:
+            self.assertEqual(action["actionStatus"], "http://schema.org/FailedActionStatus")
+            self.assertTrue(action["error"])
+            self.assertIsNone(output)
+        self.assertEqual(self.query(
+            "MATCH (r:ExecutionRecord) WHERE r.output_sha256 IS NOT NULL OR r.output_bytes IS NOT NULL RETURN r"
+        ), [])
+
+    def test_each_cli_run_records_its_own_worker(self):
+        def resume():
+            result = subprocess.run(
+                [MOJO, "main.mojo", "--resume", "--iterations", "1"],
+                cwd=ROOT, capture_output=True, text=True, timeout=45,
+                env=dict(os.environ, NEO4J_URI=URI, NEO4J_USER=self.user, NEO4J_PASSWORD=self.password),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.seed()
+        resume()
+        resume()
+        workers = [self.executions(node_id)[0]["worker"] for node_id in (0, 1)]
+        for worker in workers:
+            self.assertRegex(worker, r"^cli-worker-[0-9a-f]{8}$")
+        self.assertNotEqual(*workers)
+
     def test_failed_provenance_write_rolls_back_completion_and_edge_activation(self):
         self.seed()
         token = self.claim()
@@ -548,7 +641,9 @@ class TestWorkerRecovery(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.node()["status"], "COMPLETED")
         self.assertEqual(self.node(1)["status"], "COMPLETED")
-        self.assertEqual([row["worker"] for row in self.executions()], ["old", "cli-worker"])
+        first, second = [row["worker"] for row in self.executions()]
+        self.assertEqual(first, "old")
+        self.assertRegex(second, r"^cli-worker-[0-9a-f]{8}$")
         self.assertEqual(self.executions(1)[0]["policy"], "CARBON_AWARE")
 
     def run_cli(self, *arguments):
