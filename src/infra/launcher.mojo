@@ -5,6 +5,45 @@ trait LaunchMonitor:
     def renew(self) raises -> Bool:
         ...
 
+
+def _kill_marked_processes(marker: String) raises:
+    """
+    Kill every process that inherited the marker variable. This reaches children the service left behind
+    or moved to their own session. The service stays in the worker's process group, so Ctrl-C still stops both.
+    """
+    var os = Python.import_module("os")
+    var pathlib = Python.import_module("pathlib")
+    var clock = Python.import_module("time")
+    var kill_signal = Python.import_module("signal").SIGKILL
+    var builtins = Python.import_module("builtins")
+    var needle = builtins.str(marker).encode()
+    var give_up = Int(py=clock.monotonic_ns()) + 5_000_000_000
+    # A process may start another one during a pass, so repeat until a pass finds none.
+    while Int(py=clock.monotonic_ns()) < give_up:
+        var found = False
+        for entry in pathlib.Path("/proc").glob("[0-9]*"):
+            try:
+                if needle in entry.joinpath("environ").read_bytes():
+                    os.kill(builtins.int(entry.name), kill_signal)
+                    found = True
+            except:
+                pass  # The process has exited or belongs to another user.
+        if not found:
+            return
+        clock.sleep(0.01)
+    print("   [Launcher] Some processes of the stopped service are still running.")
+
+
+def _remove_container(name: String) raises:
+    """Killing the `docker run` client leaves its container running, so remove the container as well."""
+    var subprocess = Python.import_module("subprocess")
+    var result = subprocess.run(
+        Python.list("docker", "rm", "--force", name), capture_output=True, text=True, timeout=20
+    )
+    if Int(py=result.returncode) != 0 and "No such container" not in String(result.stderr):
+        raise Error(String(result.stderr.strip()))
+
+
 def output_summary(output: String) raises -> String:
     """The start of a service's output, short enough to store on its node."""
     var text = Python.import_module("builtins").str(output).strip()
@@ -116,10 +155,19 @@ struct ServiceLauncher:
         # newline="" keeps line endings as written: the output is hashed for provenance.
         var output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", newline="")
         var process = Python.none()
+        var service_id = String(Python.import_module("uuid").uuid4().hex)
+        var environment = Python.import_module("os").environ.copy()
+        environment["ARARAT_SERVICE_" + service_id] = "1"
+        var is_docker = String(command[0]) == "docker"
+        var arguments = command.copy()
+        if is_docker:
+            arguments.insert(2, "--name=ararat-" + service_id)
         try:
             # Use the same argument list as the unmonitored launcher.
             try:
-                process = subprocess.Popen(command, shell=False, stdout=output, stderr=subprocess.DEVNULL)
+                process = subprocess.Popen(
+                    arguments, shell=False, stdout=output, stderr=subprocess.DEVNULL, env=environment
+                )
             except error:
                 print("   [Launcher] Could not start service: " + String(error))
                 return (False, Python.none())
@@ -160,8 +208,21 @@ struct ServiceLauncher:
             if process is not None and process.poll() is None:
                 process.kill()
                 process.wait()
+                self._stop_leftovers(service_id, is_docker)
             output.close()
 
+
+    def _stop_leftovers(self, service_id: String, is_docker: Bool):
+        """Stop what outlives the killed service. A problem here must not hide why the service was stopped."""
+        try:
+            _kill_marked_processes("ARARAT_SERVICE_" + service_id)
+        except error:
+            print("   [Launcher] Could not stop the processes of the service: " + String(error))
+        if is_docker:
+            try:
+                _remove_container("ararat-" + service_id)
+            except error:
+                print("   [Launcher] Could not remove container ararat-" + service_id + ": " + String(error))
 
     def exec_shell_script(mut self, script_path: String) raises:
         """
