@@ -1,6 +1,6 @@
 from std.python import Python, PythonObject
 from std.collections import Dict, List
-from src.infra.launcher import ServiceLauncher
+from src.infra.launcher import ServiceLauncher, output_summary
 from src.controller.worker_lease import WorkerLease, lock_claim
 from src.infra.parser import WorkflowParser
 from src.core.workflow_node import WorkflowNode
@@ -825,22 +825,26 @@ struct Neo4jOrchestrator:
         node_id: Int,
         worker_id: String,
         status: String,
-        output_summary: String,
+        output: String,
         failure_reason: String = "",
         failure_detail: String = "",
     ) raises:
         """
-        Appends an immutable :ExecutionRecord provenance vertex with SHA-256 output digest,
-        UTC timestamp, worker identity, runtime image, and active placement policy.
+        Appends an immutable :ExecutionRecord provenance vertex with the size and SHA-256 digest
+        of the complete output, UTC timestamp, worker identity, runtime image, and active
+        placement policy. A failed attempt has no output, so its record has no digest or size.
         """
         var hashlib = Python.import_module("hashlib")
         var dt_mod = Python.import_module("datetime")
         var builtins = Python.import_module("builtins")
 
-        var raw_bytes = builtins.str(output_summary).encode("utf-8")
-        var sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        var sha256_hex = Python.none()
+        var out_len = Python.none()
+        if status == "COMPLETED":
+            var raw_bytes = builtins.str(output).encode("utf-8")
+            sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+            out_len = builtins.len(raw_bytes)
         var ts_utc = dt_mod.datetime.now(dt_mod.timezone.utc).isoformat()
-        var out_len = builtins.len(raw_bytes)
 
         var prov_query = (
             "MATCH (n:ServiceNode {id: $node_id}) "
@@ -864,7 +868,7 @@ struct Neo4jOrchestrator:
         session.run(prov_query, params).consume()
 
     def _mark_node_completed(
-        self, session: PythonObject, node_id: Int, claim_token: String, output_summary: String = ""
+        self, session: PythonObject, node_id: Int, claim_token: String, output: String = ""
     ) raises -> Bool:
         """Finalize only the current attempt, together with its graph and provenance changes."""
         var tx = session.begin_transaction()
@@ -873,8 +877,8 @@ struct Neo4jOrchestrator:
             if claim is None:
                 return False
             var worker = String(claim["worker"])
-            var records = self._complete_and_activate(tx, node_id, output_summary)
-            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output_summary)
+            var records = self._complete_and_activate(tx, node_id, output_summary(output))
+            self._record_execution_provenance(tx, node_id, worker, "COMPLETED", output)
             tx.commit()
             print("   [Control Plane] Node " + String(node_id) + " marked COMPLETED.")
             for i in range(len(records)):
@@ -886,7 +890,7 @@ struct Neo4jOrchestrator:
             tx.close()
 
     def _complete_and_activate(
-        self, tx: PythonObject, node_id: Int, output_summary: String
+        self, tx: PythonObject, node_id: Int, summary: String
     ) raises -> PythonObject:
         """Activate ready outbound edges and reset feedback iterations in the caller's transaction."""
         var complete_query = (
@@ -911,7 +915,7 @@ struct Neo4jOrchestrator:
         )
         var parameters = Python.dict()
         parameters["node_id"] = node_id
-        parameters["output"] = output_summary
+        parameters["output"] = summary
 
         var builtins = Python.import_module("builtins")
         var result = tx.run(complete_query, parameters)
